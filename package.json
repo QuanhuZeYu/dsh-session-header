@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-header",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Stamp every DeepSeek Harness model request with a stable per-session HTTP header, so a self-hosted gateway can forward a real conversation id upstream",
   "type": "module",
   "main": "lib/index.js",
@@ -44,5 +44,5 @@
     "@types/node": "^26.4.1",
     "typescript": "^5.9.2"
   },
-  "engines": { "node": ">=20" }
+  "engines": { "node": ">=20", "dsh": "^0.2.3-alpha.4" }
 }

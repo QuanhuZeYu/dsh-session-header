@@ -8,3 +8,5 @@
         # 想改名/关掉，就在 profile 的 cordis.patch.yml 里按 id 覆盖这一段。
         enabled: true
         headerName: x-session-id
+        # 仅使用 pi-ai 时可关闭，停止包装全局 fetch。
+        fetchFallback: true

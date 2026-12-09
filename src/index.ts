@@ -1,22 +1,13 @@
 /**
  * dsh-session-header —— 给每一次模型请求盖上一个稳定的会话头。
  *
- * 背景：Harness 的 pi-ai 路由不提供任何请求头注入口（GenerateOptions 里没有
- * headers 字段；compat 里那两个 session-affinity 开关在 DSH 的门表里对全部
- * 协议都是 withhold），所以一个按会话变化的头在配置层做不到。本插件因此走
- * 运行时两件套，且完全不改动 harness 源码：
+ * pi-ai 通过官方 llm-pi-ai/request-headers 事件直接获得单次调用身份。
+ * 配置 fetchFallback=false 时，仅使用该事件，不包装全局 fetch。
  *
- *   1. 监听 'llm/stream'（全局、前置），把本次调用的 sessionId 放进一个
- *      AsyncLocalStorage 作用域；
- *   2. 包一层 globalThis.fetch，在真正发请求的那一刻取回该值，写成请求头。
- *
- * 值取自同一条异步链，所以主会话、subagent、compaction / session-title
- * 辅助调用各带各的会话 id，不会互相串。第二层兜底：作用域丢失时改从请求体
- * 的 prompt_cache_key 取值（把 provider 的 cacheRetention 配成 long 并给模型
- * 打开 supportsLongCacheRetention 后，这个字段就是会话 id 本身）。
- *
- * 只贴「像模型请求」的出口：必须在作用域内，或者请求体同时带 string model 与
- * messages/input 数组。同进程里的 GitHub、npm、遥测等出口不会被盖章。
+ * 默认保留其它 HTTP 传输的兼容路径：llm/stream 传递异步调用作用域，
+ * fetch 在出站时补头。已由官方事件处理的调用跳过兼容写入，避免重复注入。
+ * 主会话、子代理、压缩及标题调用使用各自的会话 ID；请求体兜底仅用于
+ * 兼容路径。插件只改自己的代码与请求头，不修改 harness 源码。
  *
  * 头名默认 x-session-id。刻意避开 x-deepseek-harness-*：那是官方 provider
  * 路由成套发送的归因头族，第三方补其中一个等于留下半套归因的畸形流量。
@@ -30,6 +21,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-llm-pi-ai'
 import { resolveConfig, SessionHeaderInjector, type FetchInitLike, type InjectorConfig, type RequestScope } from './inject.js'
 
 /** 插件 fiber 名，与 cordis.patch.yml 里的 id 一致。 */
@@ -42,7 +34,10 @@ export const inject = ['llm']
 const PATCH_MARKER = Symbol.for('dsh-session-header.patched')
 
 /** 会话头插件的配置；全部字段都有默认值。 */
-export interface SessionHeaderConfig extends InjectorConfig {}
+export interface SessionHeaderConfig extends InjectorConfig {
+  /** 保留非 pi-ai HTTP 传输兼容；关闭后仅注册官方请求头事件。 */
+  fetchFallback?: boolean
+}
 
 /** 取错误文本。 */
 function message(error: unknown): string {
@@ -65,12 +60,16 @@ function hostOf(input: unknown): string {
  * @param ctx - 插件上下文。
  * @param config - 来自组合层的原始配置。
  */
-export function apply(ctx: Context, config: Partial<InjectorConfig> = {}): void {
+export function apply(ctx: Context, config: Partial<SessionHeaderConfig> = {}): void {
   const log = ctx.logger
 
   let policy: InjectorConfig
+  const { fetchFallback = true, ...injectorConfig } = config
   try {
-    policy = resolveConfig(config as Record<string, unknown>)
+    if (typeof fetchFallback !== 'boolean') {
+      throw new Error('fetchFallback must be a boolean')
+    }
+    policy = resolveConfig(injectorConfig as Record<string, unknown>)
   } catch (error) {
     // 配置写错就整个不装：半生效的注入比没有注入更难排查。
     log.warn('session-header: refused to start, ' + message(error))
@@ -83,6 +82,23 @@ export function apply(ctx: Context, config: Partial<InjectorConfig> = {}): void 
   }
 
   const injector = new SessionHeaderInjector(policy)
+
+  ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
+    injector.prepareHeaders(request, headers)
+    if (policy.debug) {
+      log.debug('session-header: official ' + injector.summary())
+    }
+    return next()
+  }, { global: true, prepend: true })
+
+  if (!fetchFallback) {
+    log.info('session-header: active, header=' + [policy.headerName, ...policy.extraHeaders].join(',')
+      + ' transport=official overwrite=' + policy.overwrite)
+    ctx.effect(() => () => {
+      log.info('session-header: disposed, ' + injector.summary())
+    }, 'session-header: official headers')
+    return
+  }
 
   ctx.on('llm/stream', (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> => {
     if (options.sessionId === undefined) return next()
@@ -100,7 +116,7 @@ export function apply(ctx: Context, config: Partial<InjectorConfig> = {}): void 
   const native = globalThis.fetch
   const nativeMark = (native as unknown as Record<symbol, unknown> | undefined)?.[PATCH_MARKER]
   if (typeof native !== 'function') {
-    log.warn('session-header: globalThis.fetch is missing; listening only, no header will be added')
+    log.warn('session-header: globalThis.fetch is missing; official header injection remains active')
     return
   }
   if (nativeMark !== undefined) {
@@ -129,7 +145,7 @@ export function apply(ctx: Context, config: Partial<InjectorConfig> = {}): void 
 
   const names = [policy.headerName, ...policy.extraHeaders]
   log.info('session-header: active, header=' + names.join(',') + ' overwrite=' + policy.overwrite
-    + ' bodyFallback=' + policy.bodyFallback)
+    + ' transport=official+fetch bodyFallback=' + policy.bodyFallback)
 
   // 卸载时只在「我们的补丁仍在最外层」时摘掉自己。若已有别的插件包在我们
   // 外面，摘了会把人家的链一起扯断，所以那种情况只报不拆。

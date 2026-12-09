@@ -5,24 +5,15 @@
 
 ## 为什么需要它
 
-Harness 的 pi-ai 路由没有留任何请求头注入口：
+DSH 0.2.3-alpha.4 的 pi-ai 路由提供 `llm-pi-ai/request-headers` 扩展点。插件直接使用本次调用的 `sessionId` 写入自定义头，保留主会话、子代理、压缩和标题调用各自的身份。
 
-- `GenerateOptions`（`packages/llm/llm/src/types.ts`）里没有 `headers` 字段；
-- `compat` 里唯一能造会话头的两个开关 `sendSessionAffinityHeaders` /
-  `sessionAffinityFormat` 在 DSH 的门表（`llm-pi-ai/src/catalog.ts`）对
-  **全部协议**都是 `withhold`：写在 route 级静默丢弃，写在模型级直接报错。
+自定义 `x-session-id` 仍由本插件提供。DeepSeek 原生路由的 `x-deepseek-harness-session-id` 属于另一套官方归因头，网关需要识别对应的头名。
 
-所以在配置层做不到。本插件用运行时两件套补上，**不修改 harness 一行源码**：
+默认保留其它 HTTP 传输的兼容路径：监听 `llm/stream` 传递异步身份，再在 fetch 出站时补头。已走官方事件的调用跳过这次兼容写入。
 
-1. 监听 `llm/stream`（`global` + `prepend`），把本次调用的 `sessionId` 放进
-   `AsyncLocalStorage` 作用域；
-2. 包一层 `globalThis.fetch`，在请求真正发出的那一刻取回该值写成请求头。
+仅使用 pi-ai 时，可设置 `fetchFallback: false`，此时插件只注册官方请求头事件，不包装全局 fetch，也不依赖请求体里的缓存键。混用其它传输时保持默认 `true`。
 
-值取自同一条异步链，所以主会话、subagent、`compaction` / `session-title`
-辅助调用各带各的会话 id，不会互相串。
-
-> 不能用 provider 配置里的 `headers:` 代替：那是**路由级单值**，并行 subagent
-> 会互相覆盖，等于所有会话共用一个 id。
+provider 的静态 `headers` 配置只提供路由级固定值，不能代替按会话变化的 ID。
 
 ## 启用：热挂载，不重启（推荐）
 
@@ -91,7 +82,8 @@ bundle 自带的 `cordis.patch.yml` 会插入 fiber `llm-session-header`，默�
 | `headerName` | `x-session-id` | 要补的头名（小写、连字符） |
 | `extraHeaders` | `[]` | 同一个值再复制到其它头名（直连上游、中间没有网关改名时用） |
 | `overwrite` | `false` | 请求里已有同名头时是否覆盖；默认尊重原值 |
-| `bodyFallback` | `true` | 作用域丢失时改从请求体 `prompt_cache_key` 取值 |
+| `fetchFallback` | `true` | 保留非 pi-ai HTTP 传输兼容；`false` 仅使用官方 pi-ai 请求头事件 |
+| `bodyFallback` | `true` | 兼容路径作用域丢失时，从请求体 `prompt_cache_key` 取值；官方路径不读取 body |
 | `debug` | `false` | 每次 stamp 打一行 debug（只打 host 与路由，不打请求体与鉴权） |
 
 未知键、类型不符、非法头名会在加载期**直接拒绝启动插件**（宁可整个不装，也不要半生效）。

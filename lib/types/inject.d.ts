@@ -1,15 +1,15 @@
 /**
- * 会话头注入的纯逻辑：配置校验、请求作用域传递、fetch 出口改写。
+ * 会话头策略：优先直接修改官方请求头，兼容路径保留调用作用域与 fetch 改写。
  *
  * 这里刻意不 import 任何 harness 包（只用 node 内置的 async_hooks），
  * 所以编译产物可以直接被 'node --test' 驱动做单元测试，不需要起整个宿主。
  *
- * 两件事分开做，是为了让「谁在调用」和「往哪个包上盖」互不依赖：
+ * 兼容路径把「谁在调用」和「往哪个包上盖」分开：
  *   1. 'llm/stream' 监听器把本次调用的 sessionId 放进 AsyncLocalStorage；
  *   2. 被包住的 fetch 在真正发请求的那一刻读回这个值，写成请求头。
  * 因为值取自同一个异步链，天然按请求配对，不存在「A 会话的头盖到 B 请求」
- * 这种串号问题 —— 这也是不能用 profile.headers 配置项替代它的原因：那是
- * 路由级单值，并行 subagent 会互相覆盖。
+ * 这种串号问题。官方路径直接使用每次请求的 sessionId；profile.headers
+ * 是路由级静态配置，不能替代这两种路径里的动态会话身份。
  *
  * @module dsh-session-header/inject
  */
@@ -25,6 +25,12 @@ export interface RequestScope {
     model: string;
     /** 辅助调用类别（compaction / session-title），同样要带会话头。 */
     purpose?: string;
+}
+/** 官方请求头事件提供的单次调用身份。 */
+export interface HeaderRequest {
+    readonly sessionId?: string;
+    readonly provider: string;
+    readonly model: string;
 }
 /** 插件运行策略；全部字段都在加载期校验完毕。 */
 export interface InjectorConfig {
@@ -89,6 +95,7 @@ export interface FetchInitLike {
 export declare class SessionHeaderInjector {
     readonly config: InjectorConfig;
     private readonly store;
+    private readonly prepared;
     /** 只读的运行计数，用于自检与卸载时汇报。 */
     readonly counters: InjectorCounters;
     constructor(config: InjectorConfig);
@@ -106,6 +113,8 @@ export declare class SessionHeaderInjector {
     trace<T>(scope: RequestScope, start: () => AsyncIterable<T>): AsyncIterable<T>;
     /** 当前调用作用域；取不到说明这次 fetch 不在模型请求链上。 */
     current(): RequestScope | undefined;
+    /** 使用官方的每请求身份写头；不保存请求或 Headers。 */
+    prepareHeaders(request: HeaderRequest, headers: Headers): void;
     /**
      * 给一次 fetch 调用补会话头。
      *
@@ -121,6 +130,8 @@ export declare class SessionHeaderInjector {
         init: FetchInitLike | undefined;
     };
     private decorateInner;
+    /** 两条注入路径共用头名、覆盖和计数策略。 */
+    private stamp;
     /** 一行摘要，供激活与卸载日志复用。 */
     summary(): string;
 }
